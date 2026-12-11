@@ -1,0 +1,144 @@
+# TEMPORARY proof workflow for #168081 / #168070 — lives only on a throwaway branch, never merges.
+name: TEMP efs-stage proof 168081
+on:
+  push:
+    branches: ['proof/168081-efs']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        timeout-minutes: 5
+        with:
+          node-version: '24'
+      - name: Bundle the real stagers (head, then base = merge-base files)
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/b"; mkdir -p "$B"
+          npm i --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/esb" esbuild@0.28.2 >/dev/null
+          ESB="node $RUNNER_TEMP/esb/node_modules/esbuild/bin/esbuild"
+          $ESB .github/proof/efs-driver.ts --bundle --platform=node --format=cjs --outfile="$B/head.cjs" --log-level=warning
+          BASE=$(git merge-base HEAD origin/main)
+          echo "BASE=$BASE HEAD=$(git rev-parse HEAD^)"
+          for f in msix-stage.ts relaunch-waiter.ts; do git show "$BASE:apps/desktop/electron/updater/$f" > "apps/desktop/electron/updater/$f"; done
+          $ESB .github/proof/efs-driver.ts --bundle --platform=node --format=cjs --outfile="$B/base.cjs" --log-level=warning
+          git checkout -- apps/desktop/electron/updater
+          echo "copyScriptBytes refs: head=$(grep -c copyScriptBytes "$B/head.cjs") base=$(grep -c copyScriptBytes "$B/base.cjs" || true)"
+          echo "copyFile( refs: head=$(grep -c 'promises.copyFile(' "$B/head.cjs" || true) base=$(grep -c 'promises.copyFile(' "$B/base.cjs")"
+      - name: EFS-encrypt the helpers; mount FAT32, exFAT and ReFS volumes
+        shell: powershell
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\efsproof'; $src = "$root\resources"
+          New-Item -ItemType Directory -Force $src, "$root\logs" | Out-Null
+          Copy-Item apps\desktop\scripts\stage-msix-update.ps1, apps\desktop\scripts\update-relaunch-waiter.ps1 $src
+          '<?xml version="1.0"?><x/>' | Set-Content -Encoding ascii "$root\update.appinstaller"
+          New-Item -ItemType File -Force "$root\empty.txt" | Out-Null
+          $p = Start-Process cipher.exe -ArgumentList @('/e', '/a', "$src\stage-msix-update.ps1", "$src\update-relaunch-waiter.ps1") -NoNewWindow -PassThru -Wait -RedirectStandardOutput "$root\logs\cipher.log"
+          Get-Content "$root\logs\cipher.log"
+          Get-ChildItem $src | ForEach-Object { "ATTR $($_.Name): $($_.Attributes)" }
+          if (-not ((Get-Item "$src\stage-msix-update.ps1").Attributes -band [IO.FileAttributes]::Encrypted)) { throw 'SETUP FAIL: source not EFS-encrypted' }
+          foreach ($v in @(@{ l = 'X'; fs = 'fat32'; mb = 512 }, @{ l = 'Y'; fs = 'exfat'; mb = 512 }, @{ l = 'R'; fs = 'refs'; mb = 4096 })) {
+            $vhd = "$root\vol-$($v.fs).vhdx"
+            $lines = @("create vdisk file=`"$vhd`" maximum=$($v.mb) type=expandable", "select vdisk file=`"$vhd`"", 'attach vdisk', 'convert mbr', 'create partition primary', "format fs=$($v.fs) quick label=NOEFS", "assign letter=$($v.l)")
+            $lines | Set-Content -Encoding ascii "$root\dp-$($v.fs).txt"
+            $p = Start-Process diskpart.exe -ArgumentList @('/s', "$root\dp-$($v.fs).txt") -NoNewWindow -PassThru -Wait -RedirectStandardOutput "$root\logs\diskpart-$($v.fs).log"
+            "diskpart $($v.fs) exit=$($p.ExitCode)"
+            if ($p.ExitCode -eq 0) { New-Item -ItemType Directory -Force "$($v.l):\tmp" | Out-Null } else { Get-Content "$root\logs\diskpart-$($v.fs).log" }
+          }
+          Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystem, Size -AutoSize | Out-String
+      - name: Control legs on the runner's EFS-capable NTFS TEMP
+        shell: powershell
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\efsproof'; $src = "$root\resources"; $B = "$env:RUNNER_TEMP\b"
+          New-Item -ItemType Directory -Force "$root\ntfs-tmp" | Out-Null
+          $env:TEMP = "$root\ntfs-tmp"; $env:TMP = $env:TEMP
+          foreach ($leg in 'base', 'head') {
+            $log = "$root\logs\leg-$leg-ntfs.log"
+            $p = Start-Process node -ArgumentList @("$B\$leg.cjs", $leg, "$src\stage-msix-update.ps1", "$src\update-relaunch-waiter.ps1", "$root\update.appinstaller") -NoNewWindow -PassThru -Wait -RedirectStandardOutput $log -RedirectStandardError "$log.err" -RedirectStandardInput "$root\empty.txt"
+            "leg $leg/ntfs exit=$($p.ExitCode)"; Get-Content $log, "$log.err"
+          }
+      - name: Probe raw CopyFileW onto FAT32 and NTFS as the runner user
+        shell: powershell
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\efsproof'; $src = "$root\resources\stage-msix-update.ps1"
+          foreach ($d in @(@{ p = 'X:\tmp\p'; n = 'runner-fat32' }, @{ p = "$root\ntfs-baseline"; n = 'runner-ntfs' })) {
+            New-Item -ItemType Directory -Force $d.p | Out-Null
+            $p = Start-Process python -ArgumentList @('.github\proof\py_probe.py', $src, $d.p, $d.n) -NoNewWindow -PassThru -Wait -RedirectStandardOutput "$root\logs\probe-$($d.n).log" -RedirectStandardError "$root\logs\probe-$($d.n).err" -RedirectStandardInput "$root\empty.txt"
+            Get-Content "$root\logs\probe-$($d.n).log", "$root\logs\probe-$($d.n).err"
+          }
+      - name: Fresh user whose OS cannot create EFS files (expired cert, no self-signed), base and head legs
+        shell: powershell
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\efsproof'
+          New-Item -ItemType Directory -Force "$root\plain", "$root\proof", "$root\b" | Out-Null
+          Copy-Item apps\desktop\scripts\stage-msix-update.ps1, apps\desktop\scripts\update-relaunch-waiter.ps1 "$root\plain"
+          Copy-Item .github\proof\* "$root\proof"
+          Copy-Item "$env:RUNNER_TEMP\b\*.cjs" "$root\b"
+          @{ node = (Get-Command node).Source; python = (Get-Command python).Source } | ConvertTo-Json | Set-Content -Encoding ascii "$root\cfg.json"
+          icacls $root /grant 'Everyone:(OI)(CI)F' /T /Q | Out-Null
+          $pw = 'Pp1!' + [guid]::NewGuid().ToString('N').Substring(0, 16)
+          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name efsuser -Password $sec -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          Add-LocalGroupMember -Group Administrators -Member efsuser
+          function Run-AsB([string]$name, [string]$script, [string]$marker) {
+            $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File $script"
+            Register-ScheduledTask -TaskName $name -Action $act -User efsuser -Password $pw -RunLevel Highest -Force | Out-Null
+            Start-ScheduledTask -TaskName $name
+            $deadline = [DateTime]::UtcNow.AddSeconds(180)
+            while (-not (Test-Path $marker) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Seconds 2 }
+            "task $name marker=$(Test-Path $marker) lastResult=$((Get-ScheduledTaskInfo -TaskName $name).LastTaskResult)"
+          }
+          # 1. efsuser encrypts its own copy of the helpers (EFS mints its self-signed cert).
+          Run-AsB 'efsenc' "$root\proof\b-encrypt.ps1" "$root\logs\b-encrypt.done"
+          Get-Content "$root\logs\b-encrypt.log"
+          if (-not ((Get-Item "$root\resB\stage-msix-update.ps1").Attributes -band [IO.FileAttributes]::Encrypted)) { throw 'SETUP FAIL: efsuser source not EFS-encrypted' }
+          # 2. No self-signed EFS certs any more, and the clock past efsuser's cert NotAfter.
+          $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\CurrentVersion\EFS'
+          New-Item -Force $pol | Out-Null
+          New-ItemProperty -Force -Path $pol -Name EfsOptions -PropertyType DWord -Value 0 | Out-Null
+          New-ItemProperty -Force -Path $pol -Name EfsConfiguration -PropertyType DWord -Value 1 | Out-Null
+          New-Item -Force 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\EFS' | Out-Null
+          New-ItemProperty -Force -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\EFS' -Name EfsConfiguration -PropertyType DWord -Value 1 | Out-Null
+          fsutil behavior set disableencryption 1
+          gpupdate /target:computer /force | Out-Null
+          Stop-Service w32time -Force -ErrorAction SilentlyContinue
+          $years = 150
+          Set-Date -Date (Get-Date).AddYears($years) | Out-Null
+          try {
+            # 3. A fresh efsuser logon: base and head legs, TEMP on plain NTFS.
+            Run-AsB 'efsrun' "$root\proof\b-run.ps1" "$root\logs\b-run.done"
+          } finally {
+            Set-Date -Date (Get-Date).AddYears(-$years) | Out-Null
+          }
+          Get-Content "$root\logs\b-run.log", "$root\logs\probe-userB.log"
+          foreach ($leg in 'base', 'head') { "leg $leg/noefs:"; Get-Content "$root\logs\leg-$leg-noefs.log" -ErrorAction SilentlyContinue }
+      - name: Check
+        shell: powershell
+        timeout-minutes: 5
+        run: |
+          $p = Start-Process python -ArgumentList @('.github\proof\check.py', 'C:\efsproof\logs') -NoNewWindow -PassThru -Wait -RedirectStandardOutput C:\efsproof\logs\check.log
+          Get-Content C:\efsproof\logs\check.log
+          exit $p.ExitCode
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 5
+        with:
+          name: efs-proof-logs
+          path: C:\efsproof\logs
